@@ -273,6 +273,7 @@ export async function startBridge(cfg: BridgeConfig) {
 				"User-Agent": `claude-code-codex-bridge/${VERSION} (${process.platform === "darwin" ? "macos" : process.platform}; ${process.arch})`,
 			},
 			body: JSON.stringify(body),
+			redirect: "manual", // never re-send the Codex token to a redirect target (review H3)
 		});
 	}
 
@@ -337,7 +338,13 @@ export async function startBridge(cfg: BridgeConfig) {
 	): Promise<Response> {
 		const url = new URL(req.url);
 		const headers = new Headers();
-		for (const [k, v] of req.headers) if (!DROP_REQUEST.has(k.toLowerCase())) headers.set(k, v);
+		for (const [k, v] of req.headers) {
+			if (DROP_REQUEST.has(k.toLowerCase())) continue;
+			// The local lock never leaves the machine, under any header name (review 2026-10-09 H27: in token mode a
+			// request can carry the lock as its bearer alongside an x-api-key).
+			if (v.includes(cfg.localToken)) continue;
+			headers.set(k, v);
+		}
 		let res: Response;
 		try {
 			res = await fetch(`${anthropicUpstream}${url.pathname}${url.search}`, {
@@ -345,11 +352,19 @@ export async function startBridge(cfg: BridgeConfig) {
 				headers,
 				body: text,
 				signal: req.signal,
+				// Never re-send credentials to wherever a redirect points (review H3; Claude Code's own gateway
+				// discovery treats any redirect as failure for the same reason).
+				redirect: "manual",
 			});
 		} catch (err) {
 			const code = (err as { code?: string; name?: string }).code ?? (err as Error).name ?? "error";
 			cfg.log(`anthropic unreachable: ${code}`);
 			return anthropicError(502, "api_error", `Could not reach Anthropic (${code}).`);
+		}
+		if (res.status >= 300 && res.status < 400) {
+			await res.body?.cancel().catch(() => undefined);
+			cfg.log(`anthropic answered ${res.status} redirect — refused`);
+			return anthropicError(502, "api_error", `Anthropic answered with a redirect (${res.status}); refused — credentials are never sent on.`);
 		}
 		const out = new Headers();
 		for (const [k, v] of res.headers) if (!DROP_RESPONSE.has(k.toLowerCase())) out.set(k, v);
@@ -446,9 +461,17 @@ export async function startBridge(cfg: BridgeConfig) {
 		const reach = async (): Promise<Response> => {
 			try {
 				const r = await callUpstream(upstreamBody, auth, abort.signal, route);
+				if (r.status >= 300 && r.status < 400) {
+					await r.body?.cancel().catch(() => undefined);
+					cfg.log(`codex backend answered ${r.status} redirect — refused`);
+					throw new UpstreamError(
+						`The Codex backend answered with a redirect (${r.status}); refused — credentials are never sent on.`,
+					);
+				}
 				recordUsage(r.headers);
 				return r;
 			} catch (err) {
+				if (err instanceof UpstreamError) throw err; // our own refusal (e.g. a redirect) — keep its reason
 				// fetch itself failed: no network, DNS, TLS interception, backend down. Carries no token or body.
 				const code =
 					(err as { code?: string; name?: string }).code ?? (err as Error).name ?? "error";

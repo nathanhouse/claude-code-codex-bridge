@@ -220,3 +220,48 @@ describe("review 2026-10-09 fixes", () => {
 		expect(codexHits).toBe(0);
 	});
 });
+
+describe("review 2026-10-09 Tier-C hardening (Nathan approved: option A)", () => {
+	test("H27: no header carrying the local lock is forwarded, even with x-api-key alongside the lock bearer", async () => {
+		claudeHits = 0;
+		const r = await send("/v1/messages", '{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}', {
+			Authorization: `Bearer ${LOCAL}`,
+			"x-api-key": "fake-api-key-for-tests",
+		});
+		expect(r.status).toBe(200);
+		expect(claudeHits).toBe(1);
+		expect(JSON.stringify(claudeReq?.headers)).not.toContain(LOCAL);
+		expect(claudeReq?.headers["x-api-key"]).toBe("fake-api-key-for-tests");
+	});
+
+	test("H3: a redirect from an upstream that receives credentials is refused, not followed", async () => {
+		let followed = 0;
+		const target = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { followed++; return new Response("{}"); } });
+		const redirecting = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${target.port}/v1/messages` } }),
+		});
+		const b = await startBridge({
+			host: "127.0.0.1", port: 0, localToken: LOCAL,
+			upstream: `http://127.0.0.1:${redirecting.port}/backend-api/codex`,
+			anthropicUpstream: `http://127.0.0.1:${redirecting.port}`,
+			codexHome: home, model: "gpt-6-astra", smallModel: "gpt-5.6-luna",
+			debug: false, log: () => {}, maxBodyBytes: 1024 * 1024, maxLineBytes: 1024 * 1024,
+		});
+		try {
+			const body = (model: string) => `{"model":"${model}","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`;
+			const claude = await fetch(`http://127.0.0.1:${b.port}/v1/messages`, { method: "POST", headers: { "Content-Type": "application/json", ...session }, body: body("claude-opus-5-5") });
+			const gpt = await fetch(`http://127.0.0.1:${b.port}/v1/messages`, { method: "POST", headers: { "Content-Type": "application/json", ...session }, body: body("gpt-5.6-sol") });
+			expect(await claude.text()).toContain("redirect");
+			expect(await gpt.text()).toContain("redirect");
+			expect(followed).toBe(0);
+			expect(claude.status).toBe(502);
+			expect(gpt.status).toBe(502);
+		} finally {
+			b.stop();
+			redirecting.stop(true);
+			target.stop(true);
+		}
+	});
+});

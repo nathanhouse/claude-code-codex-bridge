@@ -8,15 +8,11 @@ SLA (review-by from adjusted severity): HIGH 7 d · MEDIUM 30 d · LOW 90 d.
 
 | ID | Severity | Finding | Location | Origin family | Validator | Referee | Review-by |
 |---|---|---|---|---|---|---|---|
-| H27 | MEDIUM — **PROPOSED (Tier-C)** | Local bridge token forwarded to api.anthropic.com when a request carries x-api-key alongside the local bearer (token mode + apiKeyHelper) | src/bridge.ts hasClaudeLogin / claudePassthrough | Claude | VERIFIED | DOWNGRADED | 2026-11-08 |
-| H3 | LOW — **PROPOSED (Tier-C)** | Credential-bearing upstream fetches follow redirects | src/bridge.ts callUpstream / claudePassthrough | Claude | OVERSTATED | DOWNGRADED | 2027-01-07 |
 | H13/H15/H16/H18/H19/H22/H29/H30/H33/H14/H35 | LOW | Diagnostics, stale comments and test gaps — see bug log | various | Claude | VERIFIED/OVERSTATED | CONFIRMED/DOWNGRADED | 2027-01-07 |
 | H7 | INFO | Local lock in ANTHROPIC_CUSTOM_HEADERS may also be sent on Claude Code's direct api.anthropic.com calls (fast-mode / WebFetch checks) — unverified | launcher | Claude | OVERSTATED | CONTESTED | — |
 
-## Proposed (Tier-C — awaiting Nathan)
+## Proposed (Tier-C)
 
-- **H27** — in `claudePassthrough`, skip any header whose value contains the local lock (`if (v.includes(cfg.localToken)) continue;`), plus a test with `Authorization: Bearer <lock>` + `x-api-key`.
-- **H3** — `redirect: "error"` on the `callUpstream` and `claudePassthrough` fetches; a 3xx becomes a 502.
 - **H7** — unverified (docs silent): whether Claude Code also sends `ANTHROPIC_CUSTOM_HEADERS` on its direct api.anthropic.com checks. Low stakes: the lock only opens 127.0.0.1.
 
 ## Accepted risks
@@ -36,9 +32,11 @@ SLA (review-by from adjusted severity): HIGH 7 d · MEDIUM 30 d · LOW 90 d.
 | H36 | hal-any background calls followed the main model (Opus/Astra) | `ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5` in hal-any | launcher env verified with stubbed `_hal_vendor_launch`; id confirmed in docs + transcripts | B |
 | H12/H35 | Bridge warnings deleted with a temp file | stderr appended to `~/.claude/logs/claude-code-codex-bridge/bridge-YYYY-MM-DD.log` (0600); session warnings printed on exit; dead-bridge notice | stub run: log kept, no process left | B |
 | H6 | No trap — Ctrl-C at start-up orphaned the bridge | `localtraps` + INT/TERM/HUP trap kills it | live: fake bridge running before a self-SIGINT during start-up, gone after; launcher returned 130 | B |
+| H27 | Local lock could reach Anthropic (lock bearer + x-api-key) | passthrough skips any header whose value contains the lock — Tier-C, applied on Nathan's go (option A) | red→green test `H27: no header carrying the local lock is forwarded` | C |
+| H3 | Credential-bearing fetches followed redirects | `redirect: "manual"` on both; a 3xx → 502 "answered with a redirect; refused" (reason kept, not rewrapped as unreachable) | red→green test `H3: a redirect … is refused, not followed` (Claude + GPT paths, asserts nothing reached the target) | C |
 | H20/H21/H32/H22 | README + bridge.ts comments contradicted the code | README security/routing/env/usage sections rewritten; comments updated; spec + router + decisions + handover updated | read-through against code; 8-header count checked against callUpstream | A |
 
-Suite after fixes: 90 pass · `tsc -p .` clean · `selftest.sh` passes.
+Suite after fixes: 92 pass · `tsc -p .` clean · `selftest.sh` passes.
 
 ## Review history
 

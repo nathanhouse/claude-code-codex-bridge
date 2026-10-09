@@ -8,8 +8,9 @@ Responses API out (what the Codex backend speaks), authenticated with the login 
 already holds. Same Claude Code — your skills, `CLAUDE.md`, subagents, tools — different brain.
 
 ```
-claude ──► http://127.0.0.1:PORT (this bridge) ──► chatgpt.com/backend-api/codex
-           per-session token                       your Codex CLI login
+claude ──► http://127.0.0.1:PORT (this bridge) ──► chatgpt.com/backend-api/codex   GPT models · your Codex CLI login
+           per-session lock                     └─► api.anthropic.com             Claude models (hal-any/hal-astra only)
+                                                                                    · claude's own login, forwarded unchanged
 ```
 
 ## Why this and not a router app
@@ -22,10 +23,18 @@ is nothing to trust:
 - **127.0.0.1 only**, and every request needs a random per-session token — other local processes can't ride your session.
 - **No dashboard, no tunnel, no root certificate, no telemetry, no dependencies.** Two source files and a Bun runtime.
 - **Honest identity.** It tells OpenAI it is `claude-code-codex-bridge`. It does not impersonate Codex CLI.
-- **Nothing is ever logged** except event *types* (and only with `CCB_DEBUG=1`). Tokens never appear in errors.
-- **Only one upstream host.** Headers from Claude Code are never relayed; only six fixed headers go out.
+- **No prompts, bodies or tokens are ever logged.** stderr gets warnings (usage 80/95%, upstream errors, unreachable
+  hosts); `CCB_DEBUG=1` adds event *types*. Tokens never appear in errors. The `hal-*` launchers keep that stderr in
+  `~/.claude/logs/claude-code-codex-bridge/bridge-YYYY-MM-DD.log` and print the session's warnings on exit.
+- **Two upstream hosts, each with its own credential.** GPT requests go to `chatgpt.com` with eight fixed headers
+  (the Codex login, account id, content type, accept, originator, user agent, and the `session-id`/`thread-id`
+  cache route) — nothing from Claude Code is relayed. Claude requests (only in `hal-any`/`hal-astra`, and only when
+  claude's own login arrives with them) go to `api.anthropic.com` **byte-for-byte**, with every header Claude Code
+  sent except the bridge's lock (`x-ccb-token`) and hop-by-hop headers. The Codex login never goes to Anthropic; the
+  Claude login never goes to OpenAI. Findings and accepted risks: `security-findings-ledger.md`.
 
-Read it in an afternoon: `src/sse.ts` (SSE decoder), `src/translate.ts` (the mapping), `src/bridge.ts` (the server).
+Read it in an afternoon: `src/sse.ts` (SSE decoder), `src/translate.ts` (the mapping), `src/bridge.ts` (the server),
+`src/usage.ts` (subscription usage).
 
 ## Requirements
 
@@ -69,21 +78,79 @@ summaries in the session at the cost of that transcript being Astra-only.
 | `CCB_CONTEXT_TOKENS` | `872000` | the context window Claude Code should assume (it guesses 200K for unknown ids; the backend lists 272K default / 872K max and accepted 855K tokens in a live probe). Lower it for earlier compaction — the whole context is resent every turn, against your quota |
 | `CODEX_HOME` | `~/.codex` | where Codex CLI keeps `auth.json` |
 | `CCB_DEBUG` | unset | `1` logs upstream event types to stderr (never bodies) |
+| `CCB_USAGE_FILE` | unset (`hal-*`: `~/.claude/state/codex-usage.json`) | latest subscription reading, written atomically (0600) for the status line and `ccw` |
+| `CCB_CLAUDE` | `1` | `hal-astra` only: `0` = old GPT-only mode (local token as the bearer, no Claude passthrough) |
+| `CCB_CLAUDE_HAIKU` | unset (`hal-any`: `1`) | Claude Haiku ids also go to Anthropic (otherwise Haiku-class → `CCB_SMALL_MODEL`) |
+| `CCB_REQUIRE_CLAUDE_LOGIN` | unset (`hal-any`: `1`) | a Claude model without a Claude login → 401 "No Claude login reached the bridge", not a silent GPT stand-in |
+| `CCB_ANTHROPIC_UPSTREAM` | `https://api.anthropic.com` | where Claude requests go — tests only; it receives your Claude login |
 
 Three harmless notices to expect from Claude Code: "not a model this version of Claude Code
 recognizes" and "claude.ai connectors are disabled" on launch, and on exit "gpt-6-astra isn't
 described by this version's model catalog… auto-compact keeps this session within…". The first two
 are cosmetic. The third is Claude Code saying it had to *assume* a context window — the launcher
-sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the real one (272K), which is the remedy the notice asks
+sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the real one (872K), which is the remedy the notice asks
 for; it keeps printing the catalog part regardless.
+
+## Switching models mid-session (`hal-any`, `hal-astra`)
+
+`/model` in a `hal-any` or `hal-astra` session lists **Opus 5.5, Fable 5.1, Astra, Sol, Terra and Luna**, set by
+the `modelPicker` the launcher passes with `--settings`. Or type the id: `/model gpt-5.6-sol`. Normal `hal` is unaffected.
+
+| Launcher | Starts on | Background calls (titles, summaries) | Subagents | Use when |
+|---|---|---|---|---|
+| `hal-any` | **Opus 5.5** | Claude Haiku 5.5 (pinned) | follow the chosen model | you want `hal`, plus GPT one `/model` away |
+| `hal-astra` | Astra | Luna | Astra | the session is mainly GPT |
+| `hal` | Opus (direct) | Claude Haiku | Claude | you need Remote Control |
+
+| Pick | Runs on | Billed to |
+|---|---|---|
+| Astra / Sol / Terra / Luna | Codex backend | ChatGPT subscription (credits once the week is spent) |
+| Opus 5.5 / Fable 5.1 (and Haiku in `hal-any`) | `api.anthropic.com`, forwarded byte-for-byte | Claude subscription, through claude's own login |
+
+**How Claude models get through.** Both launchers set **no** `ANTHROPIC_AUTH_TOKEN`, so Claude Code sends its own
+claude.ai login to the base URL (documented gateway behaviour). The bridge's per-session lock rides in
+`x-ccb-token` (`ANTHROPIC_CUSTOM_HEADERS`) and gates every request; it is stripped before anything is forwarded. The
+bridge never reads, stores or logs the Claude login. Without a Claude login: `hal-any` refuses a Claude model (401,
+says so); `hal-astra` and `cc-astra` answer it with the configured GPT model (the original behaviour).
+`CCB_CLAUDE=0 hal-astra` restores the GPT-only mode.
+
+**Why background calls are pinned in `hal-any`:** through a gateway, Claude Code runs background calls on the
+**main** model unless `ANTHROPIC_DEFAULT_HAIKU_MODEL` names one — so after `/model` Astra they'd run on Astra.
+
+Both launchers share one body in `~/.zshrc` (`_hal_bridge_launch`). The cost against plain `hal`: a gateway session
+has **no Remote Control**, and the session depends on the bridge process. `CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000`
+sizes the GPT models only; Claude Code ignores it for a recognised Claude id, so Opus/Fable keep their full window.
+Verified live 2026-10-09: Opus 5.5 answered through `hal-any`, 545K tokens from cache.
+
+**Dry-running a launcher:** a fake `claude` on `PATH` does NOT intercept — `hal` runs Claude Code from its versions
+folder — so a "dry run" starts a real session. Stub `_hal_vendor_launch` in a `zsh -ic` instead (it receives the
+exact env and args), or use `cc-astra` with `CCB_DRY_RUN=1` (what `selftest.sh` does).
+
+**Model validation:** a request with no `stream` field gets one JSON reply, as the Messages API defines. Before
+2026-10-09 it got SSE, and `/model gpt-5.6-sol` failed with `undefined is not an object (evaluating
+'dr.usage.input_tokens')`.
+
+## Prompt cache
+
+GPT turns are cached only if the conversation reaches the same OpenAI machine each time. The backend routes by the
+`session-id` header (what Codex CLI sends); the bridge sends Claude Code's session id there and as
+`prompt_cache_key`. Without it (before 2026-10-09) a quarter of Astra turns paid full price; with it, 98–100% is
+served from cache from the second turn. Check it:
+
+- **Status line:** `⚡98%` = share of the last reply served from cache (green ≥ 80%). Red several turns running
+  while you're active = routing broken. (`commands/hal/statusline-setup.md` § Astra.)
+- **Report:** `bun ~/.claude/utils/astra-cache-report.ts [days]` — hit rate, "fast misses", credits per model,
+  ✅ Healthy / ⚠ NOT healthy.
 
 ## Usage and limits
 
 The backend reports your subscription usage on every reply (`x-codex-*` headers). The bridge
 keeps the latest reading:
 
-- `cc-astra` prints one line when the session ends — e.g. `ChatGPT pro usage: 7% of the 1-week window (resets in 4d 3h)`.
-- It warns on stderr the first time you cross **80%** and **95%**.
+- The launchers print one line when the session ends — e.g. `ChatGPT pro usage: 7% of the 1-week window (resets in 4d 3h)`.
+- It warns on stderr the first time you cross **80%** and **95%**. `cc-astra` shows that in the terminal; the `hal-*`
+  launchers keep it in the daily bridge log and repeat the session's warnings on exit. Live, use the status line's
+  `GPT wk` bar (`hal-*` start-up also prints the last reading).
 - `bun run src/usage.ts` (or `--json`) checks without starting a session — it costs one minimal
   completion (a few tokens), because only real completions carry the headers.
 - `GET http://127.0.0.1:PORT/usage` (with the session token) while the bridge is running.
@@ -107,8 +174,8 @@ bash selftest.sh --live   # + one text reply and one tool round-trip on your sub
 - **Doesn't:** enforce `max_tokens` (the Codex backend rejects an output ceiling — you get
   `stop_reason: "max_tokens"` only when the backend stops itself); relay images inside tool results
   (`[image omitted]`); refresh the login (the token lives ~10 days and Codex CLI refreshes it whenever
-  you use Codex — if you see *"Run: codex login"*, run it); `/v1/messages/count_tokens` is a deliberate
-  over-estimate.
+  you use Codex — if you see *"Run: codex login"*, run it); `/v1/messages/count_tokens` for GPT models is a
+  deliberate over-estimate (for Claude models it's Anthropic's exact count).
 
 ## The honest caveats
 

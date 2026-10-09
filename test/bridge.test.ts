@@ -149,7 +149,7 @@ describe("T8 auth.json mode warning", () => {
 });
 
 describe("T9 header whitelist + single host", () => {
-	test("only the six headers reach upstream; honest identity; no beta/custom relay", async () => {
+	test("only the whitelisted headers reach upstream (six + the two cache-route headers); honest identity; no beta/custom relay", async () => {
 		mode = "ok";
 		await post("/v1/messages", BODY, {
 			Authorization: `Bearer ${LOCAL}`,
@@ -169,6 +169,8 @@ describe("T9 header whitelist + single host", () => {
 			"chatgpt-account-id",
 			"content-type",
 			"originator",
+			"session-id",
+			"thread-id",
 		]);
 		expect(lastHeaders.authorization).toBe(`Bearer ${ACCESS}`);
 		expect(lastHeaders["chatgpt-account-id"]).toBe(ACCOUNT);
@@ -210,11 +212,50 @@ describe("T10 inbound cap + non-stream aggregation", () => {
 		expect(m.usage.input_tokens).toBe(40);
 		expect(m.usage.cache_read_input_tokens).toBe(60);
 	});
+	test("(c) stream omitted → JSON, as the Messages API defaults (the /model validator sends this)", async () => {
+		mode = "ok";
+		const { stream: _omit, ...noStream } = BODY;
+		const r = await post("/v1/messages", noStream, { Authorization: `Bearer ${LOCAL}` });
+		expect(r.status).toBe(200);
+		expect(r.headers.get("content-type")).toContain("application/json");
+		const m = (await r.json()) as { usage?: Record<string, number> };
+		expect(m.usage?.input_tokens).toBe(40);
+	});
 	test("count_tokens and health", async () => {
 		const r = await post("/v1/messages/count_tokens", BODY, { Authorization: `Bearer ${LOCAL}` });
 		expect(r.status).toBe(200);
 		expect(((await r.json()) as { input_tokens: number }).input_tokens).toBeGreaterThan(0);
 		expect((await fetch(url("/health"))).status).toBe(200);
+	});
+});
+
+describe("cache routing (measured 2026-10-09: without session-id, 0% cached; with it, 99%)", () => {
+	test("Claude Code's session id becomes the cache route and key; a subagent keeps its own thread", async () => {
+		mode = "ok";
+		await post("/v1/messages", BODY, {
+			Authorization: `Bearer ${LOCAL}`,
+			"x-claude-code-session-id": "sess-123",
+			"x-claude-code-agent-id": "agent-9",
+		});
+		expect(lastHeaders["session-id"]).toBe("sess-123");
+		expect(lastHeaders["thread-id"]).toBe("agent-9");
+		expect(lastBody.prompt_cache_key).toBe("sess-123");
+	});
+	test("main conversation: thread = session", async () => {
+		await post("/v1/messages", BODY, { Authorization: `Bearer ${LOCAL}`, "x-claude-code-session-id": "sess-123" });
+		expect(lastHeaders["thread-id"]).toBe("sess-123");
+	});
+	test("no session header: still routed, on the bridge's own stable key", async () => {
+		await post("/v1/messages", BODY, { Authorization: `Bearer ${LOCAL}` });
+		const first = lastHeaders["session-id"];
+		expect(first).toBeTruthy();
+		expect(lastBody.prompt_cache_key).toBe(first);
+		await post("/v1/messages", BODY, { Authorization: `Bearer ${LOCAL}` });
+		expect(lastHeaders["session-id"]).toBe(first);
+	});
+	test("a junk session header is not passed upstream", async () => {
+		await post("/v1/messages", BODY, { Authorization: `Bearer ${LOCAL}`, "x-claude-code-session-id": "x".repeat(500) });
+		expect(lastHeaders["session-id"]?.length ?? 0).toBeLessThanOrEqual(128);
 	});
 });
 

@@ -956,3 +956,50 @@ describe("thinking off by default (resumable transcripts)", () => {
 		expect(aggregate(out).content).toEqual([{ type: "text", text: "ok" }]);
 	});
 });
+
+describe("tool arguments delivered only at done (gpt-5.6-sol, measured 2026-10-09)", () => {
+	// Sol names the call up front and sends NO function_call_arguments.delta — the arguments arrive only in
+	// function_call_arguments.done / output_item.done. Before the fix the block closed empty and Claude Code got
+	// `Read {}` → "file_path is missing", 99 times in one 2-minute turn.
+	const call = (id: string, args: string) => ({ type: "function_call", id, call_id: `call_${id}`, name: "Read", arguments: args });
+	const sol = [
+		created,
+		{ type: "response.output_item.added", output_index: 0, item: { ...call("fc_1", ""), status: "in_progress" } },
+		{ type: "response.function_call_arguments.done", item_id: "fc_1", output_index: 0, arguments: '{"file_path":"/etc/hosts"}' },
+		{ type: "response.output_item.done", output_index: 0, item: call("fc_1", '{"file_path":"/etc/hosts"}') },
+		{ type: "response.output_item.added", output_index: 1, item: { ...call("fc_2", ""), status: "in_progress" } },
+		{ type: "response.output_item.done", output_index: 1, item: call("fc_2", '{"file_path":"/etc/shells"}') },
+		completed(USAGE),
+	];
+	test("every parallel call carries its arguments", () => {
+		const msg = aggregate(run(sol)) as { content: { type: string; name: string; input: Record<string, string> }[]; stop_reason: string };
+		const uses = msg.content.filter((b) => b.type === "tool_use");
+		expect(uses.map((u) => u.input.file_path)).toEqual(["/etc/hosts", "/etc/shells"]);
+		expect(msg.stop_reason).toBe("tool_use");
+	});
+	test("streamed deltas are not duplicated by the done payload (Astra path unchanged)", () => {
+		const astra = [
+			created,
+			{ type: "response.output_item.added", output_index: 0, item: { ...call("fc_1", ""), status: "in_progress" } },
+			{ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: '{"file_path":' },
+			{ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: '"/etc/hosts"}' },
+			{ type: "response.output_item.done", output_index: 0, item: call("fc_1", '{"file_path":"/etc/hosts"}') },
+			completed(USAGE),
+		];
+		const msg = aggregate(run(astra)) as { content: { input: Record<string, string> }[] };
+		expect(msg.content[0]?.input).toEqual({ file_path: "/etc/hosts" });
+	});
+});
+
+describe("review 2026-10-09 H28: done-only arguments respect maxArgBytes on the deferred-name path", () => {
+	test("deferred name + oversized done arguments → terminal error, no tool_use emitted", () => {
+		const m = new ResponsesToAnthropic({ maxArgBytes: 16 });
+		const out = [
+			created,
+			{ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_9", call_id: "c9", name: "", arguments: "", status: "in_progress" } },
+			{ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_9", call_id: "c9", name: "Read", arguments: `{"file_path":"${"x".repeat(64)}"}` } },
+		].flatMap((e) => m.push(e));
+		expect(out.some((e) => e.type === "error")).toBe(true);
+		expect(JSON.stringify(out)).not.toContain('"partial_json"');
+	});
+});

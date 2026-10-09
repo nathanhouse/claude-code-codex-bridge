@@ -1,5 +1,5 @@
 // HAL-ID: #HAL-20260910-2124-NH-D0
-// Description: Localhost bridge — Anthropic Messages API in, Codex backend (OpenAI Responses) out, using the Codex CLI's stored login. Zero dependencies.
+// Description: Localhost bridge — Anthropic Messages API in; GPT models out to the Codex backend (OpenAI Responses) with the Codex CLI's stored login, Claude models forwarded unchanged to Anthropic with claude's own login. Zero dependencies.
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,10 +27,19 @@ export const VERSION = "0.1.0";
 export interface BridgeConfig {
 	host: string;
 	port: number;
-	/** Per-session shared secret Claude Code must present as `Authorization: Bearer`. */
+	/** Per-session shared secret: `x-ccb-token` header (passthrough mode) or `Authorization: Bearer` (token mode). */
 	localToken: string;
 	/** Base URL of the Codex backend (`…/backend-api/codex`). Override only for tests. */
 	upstream: string;
+	/** Where claude-* requests go when the session carries its own Claude login (default api.anthropic.com). */
+	anthropicUpstream?: string;
+	/** Send Claude Haiku ids to Anthropic too (hal-any, which also pins ANTHROPIC_DEFAULT_HAIKU_MODEL to Claude Haiku). */
+	claudeHaiku?: boolean;
+	/**
+	 * Refuse a Claude model when no Claude login reached the bridge, instead of answering it with the GPT model
+	 * (hal-any: the screen says Opus, so a silent GPT stand-in would be wrong and would spend the ChatGPT week).
+	 */
+	requireClaudeLogin?: boolean;
 	/** Directory holding Codex CLI's `auth.json`. */
 	codexHome: string;
 	model: string;
@@ -40,7 +49,7 @@ export interface BridgeConfig {
 	log: (line: string) => void;
 	maxBodyBytes: number;
 	maxLineBytes: number;
-	/** Cap on a non-streaming (stream:false) reply assembled in memory. */
+	/** Cap on a non-streaming reply (`stream` false or omitted) assembled in memory. */
 	maxAggregateBytes?: number;
 	/** If set, the latest usage reading is written here (JSON, numbers only) for other tools. */
 	usageFile?: string;
@@ -68,12 +77,57 @@ function sse(ev: AnthropicEvent): string {
 	return `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`;
 }
 
+function secretEquals(given: string, expected: string): boolean {
+	const a = Buffer.from(given, "utf8");
+	const b = Buffer.from(expected, "utf8");
+	return a.length === b.length && timingSafeEqual(a, b);
+}
+
 function tokenMatches(header: string | null, expected: string): boolean {
 	if (!header?.startsWith("Bearer ")) return false;
-	const given = Buffer.from(header.slice(7), "utf8");
-	const want = Buffer.from(expected, "utf8");
-	return given.length === want.length && timingSafeEqual(given, want);
+	return secretEquals(header.slice(7), expected);
 }
+
+/**
+ * The caller is this session's claude: the local token arrives either as the bearer (token mode) or in
+ * `x-ccb-token` (passthrough mode, where Authorization carries the session's own claude.ai login).
+ */
+function localAuthorized(req: Request, expected: string): boolean {
+	const custom = req.headers.get("x-ccb-token");
+	if (custom !== null) return secretEquals(custom, expected);
+	return tokenMatches(req.headers.get("authorization"), expected);
+}
+
+/** True when the request carries a Claude credential of its own — anything but our local token. */
+function hasClaudeLogin(req: Request, localToken: string): boolean {
+	if (req.headers.get("x-api-key")) return true;
+	const auth = req.headers.get("authorization");
+	return !!auth?.startsWith("Bearer ") && !tokenMatches(auth, localToken);
+}
+
+interface CacheRoute {
+	session: string;
+	thread: string;
+}
+
+/** A Claude Code session/agent id fit to send upstream as a header: short, printable, no separators. */
+function routeId(v: string | null): string | null {
+	return v && /^[A-Za-z0-9._:-]{1,128}$/.test(v) ? v : null;
+}
+
+/**
+ * Opus/Sonnet/Fable-class ids go to Anthropic. Haiku-class background calls stay on the cheap GPT tier
+ * (hal-astra) unless `includeHaiku` (hal-any, where the session is Claude-first).
+ */
+function isClaudeModel(model: unknown, includeHaiku = false): boolean {
+	const m = typeof model === "string" ? model : "";
+	return /^claude/i.test(m) && (includeHaiku || !/haiku/i.test(m));
+}
+
+// Never forwarded: our own credential, and hop-by-hop / length headers the runtime recomputes.
+const DROP_REQUEST = new Set(["host", "content-length", "connection", "x-ccb-token", "accept-encoding", "transfer-encoding"]);
+// Bun's fetch has already decoded the body, so encoding/length headers would now be wrong.
+const DROP_RESPONSE = new Set(["content-encoding", "content-length", "transfer-encoding", "connection"]);
 
 interface CodexAuth {
 	accessToken: string;
@@ -164,6 +218,7 @@ async function readIdle(
 export async function startBridge(cfg: BridgeConfig) {
 	const upstreamIdleMs = cfg.upstreamIdleMs ?? 10 * 60 * 1000;
 	const cacheKey = crypto.randomUUID();
+	const anthropicUpstream = (cfg.anthropicUpstream ?? "https://api.anthropic.com").replace(/\/$/, "");
 	const warned = new Set<string>();
 	const warnOnce = (msg: string) => {
 		if (warned.has(msg)) return;
@@ -199,6 +254,7 @@ export async function startBridge(cfg: BridgeConfig) {
 		body: unknown,
 		auth: CodexAuth,
 		signal: AbortSignal,
+		route: CacheRoute,
 	): Promise<Response> {
 		return fetch(`${cfg.upstream}/responses`, {
 			method: "POST",
@@ -209,6 +265,11 @@ export async function startBridge(cfg: BridgeConfig) {
 				"Content-Type": "application/json",
 				Accept: "text/event-stream",
 				originator: "claude-code-codex-bridge",
+				// What Codex CLI sends: the backend pins a conversation's requests to the machine holding its
+				// prompt cache by `session-id`. Without it, measured 2026-10-09: 0% cached on 3 of 4 identical
+				// calls; with it, 99% from the second call. That gap was most of Astra's weekly burn.
+				"session-id": route.session,
+				"thread-id": route.thread,
 				"User-Agent": `claude-code-codex-bridge/${VERSION} (${process.platform === "darwin" ? "macos" : process.platform}; ${process.arch})`,
 			},
 			body: JSON.stringify(body),
@@ -264,6 +325,60 @@ export async function startBridge(cfg: BridgeConfig) {
 		}
 	}
 
+	/**
+	 * Forward a Claude-model request to Anthropic exactly as Claude Code sent it: same path and query,
+	 * same body bytes (prompt cache and thinking signatures depend on it), every header except our token.
+	 * The Claude login is Claude Code's own; the bridge never reads, stores or logs it.
+	 */
+	async function claudePassthrough(
+		req: Request,
+		text: string,
+		server: { timeout(req: Request, s: number): void },
+	): Promise<Response> {
+		const url = new URL(req.url);
+		const headers = new Headers();
+		for (const [k, v] of req.headers) if (!DROP_REQUEST.has(k.toLowerCase())) headers.set(k, v);
+		let res: Response;
+		try {
+			res = await fetch(`${anthropicUpstream}${url.pathname}${url.search}`, {
+				method: "POST",
+				headers,
+				body: text,
+				signal: req.signal,
+			});
+		} catch (err) {
+			const code = (err as { code?: string; name?: string }).code ?? (err as Error).name ?? "error";
+			cfg.log(`anthropic unreachable: ${code}`);
+			return anthropicError(502, "api_error", `Could not reach Anthropic (${code}).`);
+		}
+		const out = new Headers();
+		for (const [k, v] of res.headers) if (!DROP_RESPONSE.has(k.toLowerCase())) out.set(k, v);
+		server.timeout(req, 0); // a streamed reply can be quiet between events
+		return new Response(res.body, { status: res.status, headers: out });
+	}
+
+	/**
+	 * The request body as text, or null when it exceeds maxBodyBytes. Drains an oversized upload before the
+	 * caller refuses it: an early reply leaves the keep-alive socket half-read and the client's NEXT request
+	 * stalls on it (measured). Bun's maxRequestBodySize (2× cap) bounds this read.
+	 */
+	async function readCapped(req: Request): Promise<string | null> {
+		const len = Number(req.headers.get("content-length") ?? 0);
+		if (len > cfg.maxBodyBytes) {
+			await req.arrayBuffer().catch(() => undefined);
+			return null;
+		}
+		const text = await req.text();
+		return Buffer.byteLength(text, "utf8") > cfg.maxBodyBytes ? null : text;
+	}
+
+	const noClaudeLogin = () =>
+		anthropicError(
+			401,
+			"authentication_error",
+			"No Claude login reached the bridge, so this Claude model can't run on the Claude subscription. Run /login in Claude Code, or pick a GPT model.",
+		);
+
 	async function messages(
 		req: Request,
 		server: { timeout(req: Request, s: number): void },
@@ -275,15 +390,8 @@ export async function startBridge(cfg: BridgeConfig) {
 				`request body exceeds ${cfg.maxBodyBytes} bytes`,
 			);
 
-		const len = Number(req.headers.get("content-length") ?? 0);
-		if (len > cfg.maxBodyBytes) {
-			// Drain the upload before refusing: an early reply leaves the keep-alive socket half-read and the
-			// client's NEXT request stalls on it (measured). Bun's maxRequestBodySize (2× cap) bounds this read.
-			await req.arrayBuffer().catch(() => undefined);
-			return tooLarge();
-		}
-		const text = await req.text();
-		if (Buffer.byteLength(text, "utf8") > cfg.maxBodyBytes) return tooLarge();
+		const text = await readCapped(req);
+		if (text === null) return tooLarge();
 		let body: Record<string, unknown>;
 		try {
 			body = JSON.parse(text);
@@ -293,12 +401,33 @@ export async function startBridge(cfg: BridgeConfig) {
 		if (!body || typeof body !== "object" || Array.isArray(body))
 			return anthropicError(400, "invalid_request_error", "body must be a JSON object");
 
+		// A Claude model picked in this session runs on the Claude subscription, not as a GPT stand-in.
+		// Without a Claude login (token mode) the old mapping applies: Opus-class → the configured GPT model —
+		// unless the session is Claude-first (requireClaudeLogin), where that would be a silent model swap.
+		const modelId = typeof body.model === "string" ? body.model.slice(0, 80) : "?";
+		if (isClaudeModel(body.model, cfg.claudeHaiku)) {
+			if (hasClaudeLogin(req, cfg.localToken)) {
+				if (cfg.debug) cfg.log(`route ${modelId} → anthropic`);
+				return claudePassthrough(req, text, server);
+			}
+			if (cfg.requireClaudeLogin) return noClaudeLogin();
+		}
+		if (cfg.debug) cfg.log(`route ${modelId} → codex`);
+
+		// One cache route per Claude Code conversation (as Codex does: subagents share the session's route
+		// and key, each keeps its own thread). Falls back to the bridge's own key, which is stable per launch.
+		const session = routeId(req.headers.get("x-claude-code-session-id")) ?? cacheKey;
+		const route: CacheRoute = {
+			session,
+			thread: routeId(req.headers.get("x-claude-code-agent-id")) ?? session,
+		};
+
 		let upstreamBody: Record<string, unknown>;
 		try {
 			upstreamBody = toResponsesRequest(body, {
 				model: cfg.model,
 				smallModel: cfg.smallModel,
-				cacheKey,
+				cacheKey: route.session,
 				warn: warnOnce,
 				reasoningEffort: cfg.reasoningEffort,
 				serviceTier: cfg.serviceTier,
@@ -316,7 +445,7 @@ export async function startBridge(cfg: BridgeConfig) {
 		const abort = new AbortController();
 		const reach = async (): Promise<Response> => {
 			try {
-				const r = await callUpstream(upstreamBody, auth, abort.signal);
+				const r = await callUpstream(upstreamBody, auth, abort.signal, route);
 				recordUsage(r.headers);
 				return r;
 			} catch (err) {
@@ -373,7 +502,9 @@ export async function startBridge(cfg: BridgeConfig) {
 			return anthropicError(502, "api_error", `upstream returned HTTP ${res.status}${suffix}`);
 		}
 
-		if (body.stream === false) {
+		// The Messages API streams only when asked: an omitted `stream` means a single JSON reply.
+		// Claude Code's /model validation sends no `stream` and reads `usage` straight off the body.
+		if (body.stream !== true) {
 			const cap = cfg.maxAggregateBytes ?? 16 * 1024 * 1024;
 			const events: AnthropicEvent[] = [];
 			let bytes = 0;
@@ -416,7 +547,7 @@ export async function startBridge(cfg: BridgeConfig) {
 			const url = new URL(req.url);
 			if (req.method === "GET" && url.pathname === "/health")
 				return Response.json({ ok: true, version: VERSION });
-			if (!tokenMatches(req.headers.get("authorization"), cfg.localToken)) {
+			if (!localAuthorized(req, cfg.localToken)) {
 				return anthropicError(401, "authentication_error", "missing or invalid local bridge token");
 			}
 			if (req.method === "GET" && url.pathname === "/usage") {
@@ -433,13 +564,18 @@ export async function startBridge(cfg: BridgeConfig) {
 				return Response.json(lastUsage);
 			}
 			if (req.method === "POST" && url.pathname === "/v1/messages/count_tokens") {
+				const text = await readCapped(req);
+				if (text === null)
+					return anthropicError(413, "invalid_request_error", `request body exceeds ${cfg.maxBodyBytes} bytes`);
+				let parsed: Record<string, unknown>;
 				try {
-					return Response.json({
-						input_tokens: estimateTokens(await req.json()),
-					});
+					parsed = JSON.parse(text);
 				} catch {
 					return anthropicError(400, "invalid_request_error", "body is not valid JSON");
 				}
+				if (isClaudeModel(parsed?.model, cfg.claudeHaiku) && hasClaudeLogin(req, cfg.localToken))
+					return claudePassthrough(req, text, srv);
+				return Response.json({ input_tokens: estimateTokens(parsed) });
 			}
 			if (req.method === "POST" && url.pathname === "/v1/messages") {
 				try {
@@ -489,6 +625,9 @@ if (import.meta.main) {
 		port: Number(env.CCB_PORT ?? 0),
 		localToken: token,
 		upstream: env.CCB_UPSTREAM ?? DEFAULT_UPSTREAM,
+		anthropicUpstream: env.CCB_ANTHROPIC_UPSTREAM || undefined,
+		claudeHaiku: env.CCB_CLAUDE_HAIKU === "1",
+		requireClaudeLogin: env.CCB_REQUIRE_CLAUDE_LOGIN === "1",
 		codexHome: env.CODEX_HOME ?? join(homedir(), ".codex"),
 		model: env.CCB_MODEL ?? "gpt-6-astra",
 		smallModel: env.CCB_SMALL_MODEL ?? "gpt-5.6-luna",

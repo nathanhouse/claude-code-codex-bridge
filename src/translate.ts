@@ -578,12 +578,34 @@ export class ResponsesToAnthropic {
 			const args = entry.pending.args.length
 				? entry.pending.args.join("")
 				: String(item.arguments ?? "");
-			if (args)
+			// Done-only arguments never passed the per-delta cap — check them here before emitting.
+			if (Buffer.byteLength(args, "utf8") > this.maxArgBytes) {
+				this.fail(out, "tool call arguments too large");
+				return;
+			}
+			if (args) {
 				this.delta(out, id, 0, {
 					type: "input_json_delta",
 					partial_json: args,
 				});
+				const opened = entry.blocks.get(0);
+				if (opened) opened.args = Buffer.byteLength(args, "utf8"); // sent — not again below
+			}
 			entry.pending = undefined;
+		}
+		// Some models (gpt-5.6-sol) name the call up front but stream NO argument deltas: the arguments exist
+		// only in the done item. Without this the block closed with `{}` and every tool call failed.
+		const tool = entry.blocks.get(0);
+		if (tool?.kind === "tool_use" && tool.args === 0) {
+			const args = String(item.arguments ?? "");
+			if (Buffer.byteLength(args, "utf8") > this.maxArgBytes) {
+				this.fail(out, "tool call arguments too large");
+				return;
+			}
+			if (args) {
+				tool.args = Buffer.byteLength(args, "utf8");
+				this.delta(out, id, 0, { type: "input_json_delta", partial_json: args });
+			}
 		}
 		for (const block of inContentOrder(entry.blocks)) {
 			if (block.kind === "tool_use" && item.name && block.name !== String(item.name)) {

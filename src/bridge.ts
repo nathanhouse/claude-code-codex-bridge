@@ -5,6 +5,7 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+	AWS_REGION_RE,
 	type BedrockOptions,
 	BedrockRoutes,
 	BedrockTally,
@@ -668,6 +669,7 @@ export async function startBridge(cfg: BridgeConfig) {
 						cacheKey: routeId(req.headers.get("x-claude-code-session-id")) ?? cacheKey,
 						warn: warnOnce,
 						reasoningEffort: cfg.reasoningEffort,
+						maxOutputTokens: bedrock.opts.maxOutputTokens,
 					})
 				: toChatRequest(body, {
 						model: cfg.model,
@@ -905,12 +907,52 @@ export async function startBridge(cfg: BridgeConfig) {
 	};
 }
 
+/**
+ * Settings that decide where a credential goes are checked before anything is minted or sent (review
+ * 2026-12-04, H19/M1): Bun loads a `.env` from the launch folder, so an unchecked override could send the
+ * Codex token, the Claude login or the Bedrock key anywhere. Test hosts need CCB_ALLOW_TEST_UPSTREAMS=1.
+ * Returns one message per problem; empty = fine.
+ */
+export function checkCliEnv(env: Record<string, string | undefined>): string[] {
+	const errors: string[] = [];
+	const testing = env.CCB_ALLOW_TEST_UPSTREAMS === "1";
+	const pinned = (name: string, host: string) => {
+		const v = env[name];
+		if (!v || testing) return;
+		let u: URL | null = null;
+		try {
+			u = new URL(v);
+		} catch {}
+		if (!u || u.protocol !== "https:" || u.hostname !== host || u.username || u.password)
+			errors.push(
+				`${name} must be an https://${host} address (other hosts are for tests only: CCB_ALLOW_TEST_UPSTREAMS=1)`,
+			);
+	};
+	pinned("CCB_UPSTREAM", "chatgpt.com");
+	pinned("CCB_ANTHROPIC_UPSTREAM", "api.anthropic.com");
+	if (env.CCB_PROVIDER === "bedrock") {
+		const region = env.CCB_BEDROCK_REGION || "us-west-2";
+		if (!AWS_REGION_RE.test(region))
+			errors.push(`CCB_BEDROCK_REGION "${region.slice(0, 40)}" is not an AWS region name`);
+		else pinned("CCB_BEDROCK_BASE", `bedrock-mantle.${region}.api.aws`);
+	}
+	const max = env.CCB_MAX_OUTPUT;
+	if (max !== undefined && max !== "" && !/^[1-9]\d{0,6}$/.test(max))
+		errors.push(`CCB_MAX_OUTPUT must be a positive whole number (got "${max.slice(0, 20)}")`);
+	return errors;
+}
+
 // ---------- CLI entry (used by the cc-astra launcher) ----------
 if (import.meta.main) {
 	const env = process.env;
 	const token = env.CCB_LOCAL_TOKEN;
 	if (!token) {
 		console.error("CCB_LOCAL_TOKEN is required (the launcher sets it)");
+		process.exit(2);
+	}
+	const envErrors = checkCliEnv(env);
+	if (envErrors.length) {
+		for (const e of envErrors) console.error(`[ccb] ${e}`);
 		process.exit(2);
 	}
 	const isBedrock = env.CCB_PROVIDER === "bedrock";

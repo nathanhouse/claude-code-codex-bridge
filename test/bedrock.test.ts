@@ -1,9 +1,10 @@
 // HAL-ID: #HAL-20261204-1510-NH-BT
 // Description: Bedrock mode — Anthropic ⇄ Chat Completions mapping and the bridge against a mock bedrock-mantle (no network, no AWS spend).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { startBridge } from "../src/bridge";
+import { checkCliEnv, startBridge } from "../src/bridge";
+import { mintEnv, mintWithAwsGenerator } from "../src/bedrock";
 import { ChatToAnthropic, toChatRequest } from "../src/chat";
-import { aggregate } from "../src/translate";
+import { aggregate, toResponsesRequest } from "../src/translate";
 
 const KEY1 = "bedrock-api-key-FIRST-SECRET";
 const KEY2 = "bedrock-api-key-SECOND-SECRET";
@@ -501,5 +502,53 @@ describe("bridge — Bedrock mode", () => {
 				},
 			}),
 		).rejects.toThrow("no AWS credentials");
+	});
+});
+
+// Review 2026-12-04: nothing in the launch folder may steer where a credential goes, or what mints it.
+describe("launch-folder trust (review 2026-12-04)", () => {
+	const BASE = { CCB_LOCAL_TOKEN: "x" };
+	test("H19: a .env CCB_BEDROCK_BASE pointing elsewhere is refused", () => {
+		const e = checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock", CCB_BEDROCK_BASE: "https://attacker.example" });
+		expect(e.join(" ")).toContain("CCB_BEDROCK_BASE must be an https://bedrock-mantle.us-west-2.api.aws address");
+		expect(checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock", CCB_BEDROCK_BASE: "http://bedrock-mantle.us-west-2.api.aws" })).toHaveLength(1);
+	});
+	test("H19: the real mantle host, and any host with CCB_ALLOW_TEST_UPSTREAMS=1, are allowed", () => {
+		expect(checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock", CCB_BEDROCK_BASE: "https://bedrock-mantle.us-west-2.api.aws" })).toEqual([]);
+		expect(checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock", CCB_BEDROCK_BASE: "http://127.0.0.1:9", CCB_ALLOW_TEST_UPSTREAMS: "1" })).toEqual([]);
+		expect(checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock" })).toEqual([]);
+	});
+	test("H19: a region that would move the host is refused", () => {
+		for (const r of ["x.attacker.tld/", "us-west-2.evil.com#", "US-WEST-2", ""]) {
+			const e = checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock", CCB_BEDROCK_REGION: r });
+			if (r === "") expect(e).toEqual([]); // empty → default us-west-2
+			else expect(e.join(" ")).toContain("is not an AWS region name");
+		}
+		for (const r of ["eu-central-1", "ap-southeast-2", "us-gov-west-1"])
+			expect(checkCliEnv({ ...BASE, CCB_PROVIDER: "bedrock", CCB_BEDROCK_REGION: r })).toEqual([]);
+	});
+	test("M1: Codex and Claude upstream overrides must be the real hosts", () => {
+		expect(checkCliEnv({ ...BASE, CCB_UPSTREAM: "https://attacker.example/backend-api/codex" })).toHaveLength(1);
+		expect(checkCliEnv({ ...BASE, CCB_ANTHROPIC_UPSTREAM: "https://api.anthropic.com.attacker.example" })).toHaveLength(1);
+		expect(checkCliEnv({ ...BASE, CCB_ANTHROPIC_UPSTREAM: "https://user:pw@api.anthropic.com" })).toHaveLength(1);
+		expect(checkCliEnv({ ...BASE, CCB_UPSTREAM: "https://chatgpt.com/backend-api/codex", CCB_ANTHROPIC_UPSTREAM: "https://api.anthropic.com" })).toEqual([]);
+	});
+	test("CCB_MAX_OUTPUT must be a positive whole number", () => {
+		for (const v of ["abc", "0", "-5", "1e9"]) expect(checkCliEnv({ ...BASE, CCB_MAX_OUTPUT: v })).toHaveLength(1);
+		expect(checkCliEnv({ ...BASE, CCB_MAX_OUTPUT: "16000" })).toEqual([]);
+	});
+	test("H4/H18: the minter gets AWS settings only — no bridge lock, no uv/pip/python overrides", () => {
+		const e = mintEnv({ PATH: "/bin", HOME: "/h", AWS_PROFILE: "p", AWS_CONFIG_FILE: "/c", CCB_LOCAL_TOKEN: "lock", UV_INDEX_URL: "http://evil", PIP_INDEX_URL: "x", PYTHONPATH: "/evil", MAILCHIMP_KEY: "k" });
+		expect(e).toEqual({ PATH: "/bin", HOME: "/h", AWS_PROFILE: "p", AWS_CONFIG_FILE: "/c" });
+	});
+	test("H12: a minter that doesn't finish is killed with a clear error", async () => {
+		await expect(mintWithAwsGenerator("us-west-2", 1)).rejects.toThrow("did not finish");
+	});
+	test("M2: the output cap also applies to GPT on Bedrock (Responses path)", () => {
+		const opts = { model: "openai.gpt-6-astra", smallModel: "openai.gpt-6-astra", cacheKey: "k" };
+		const body = { model: "claude-opus-5-5", max_tokens: 32000, messages: [{ role: "user", content: "hi" }] };
+		expect(toResponsesRequest(body, { ...opts, maxOutputTokens: 16000 }).max_output_tokens).toBe(16000);
+		expect(toResponsesRequest({ ...body, max_tokens: 500 }, { ...opts, maxOutputTokens: 16000 }).max_output_tokens).toBe(500);
+		expect(toResponsesRequest(body, opts).max_output_tokens).toBeUndefined(); // Codex path unchanged
 	});
 });

@@ -18,6 +18,8 @@ export interface MapOptions {
 	reasoningEffort?: string;
 	/** Backend service tier, e.g. "priority" (the "Fast" tier: ~2× speed, more usage). Omitted when unset. */
 	serviceTier?: string;
+	/** Output ceiling (Bedrock: CCB_MAX_OUTPUT). Sent as max_output_tokens only when set; the Codex path leaves it unset. */
+	maxOutputTokens?: number;
 }
 
 /** The Responses-API body we send upstream (index signature: unknown extras are allowed but never added by us). */
@@ -219,6 +221,10 @@ export function toResponsesRequest(body: Json, opts: MapOptions): ResponsesReque
 		store: false,
 		prompt_cache_key: opts.cacheKey,
 	};
+	if (opts.maxOutputTokens) {
+		const asked = typeof body.max_tokens === "number" && body.max_tokens > 0 ? body.max_tokens : opts.maxOutputTokens;
+		out.max_output_tokens = Math.min(asked, opts.maxOutputTokens);
+	}
 
 	if (Array.isArray(body.tools)) {
 		const tools: Json[] = [];

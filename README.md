@@ -82,7 +82,10 @@ summaries in the session at the cost of that transcript being Astra-only.
 | `CCB_CLAUDE` | `1` | `hal-astra` only: `0` = old GPT-only mode (local token as the bearer, no Claude passthrough) |
 | `CCB_CLAUDE_HAIKU` | unset (`hal-any`: `1`) | Claude Haiku ids also go to Anthropic (otherwise Haiku-class → `CCB_SMALL_MODEL`) |
 | `CCB_REQUIRE_CLAUDE_LOGIN` | unset (`hal-any`: `1`) | a Claude model without a Claude login → 401 "No Claude login reached the bridge", not a silent GPT stand-in |
-| `CCB_ANTHROPIC_UPSTREAM` | `https://api.anthropic.com` | where Claude requests go — tests only; it receives your Claude login |
+| `CCB_ANTHROPIC_UPSTREAM` | `https://api.anthropic.com` | where Claude requests go — it receives your Claude login, so only `https://api.anthropic.com` is accepted (likewise `CCB_UPSTREAM`: only `https://chatgpt.com`) unless `CCB_ALLOW_TEST_UPSTREAMS=1` |
+| `CCB_ALLOW_TEST_UPSTREAMS` | unset | `1` lets the upstream/base overrides point at a test server; never set it for real use |
+
+**Launch-folder trust (review 2026-12-04):** the launchers run `bun --no-env-file`, so a `.env` in the folder you start from is not read; the bridge also refuses any upstream override that is not the real host. The Bedrock key minter runs in a private temp folder with `uv --no-config` and `python -I`, and gets only the `AWS_*`/`PATH`/`HOME` settings, so a cloned repo cannot swap the AWS key generator. Running the bridge by hand? Use `bun --no-env-file run src/bridge.ts` (`bun start` does).
 
 Three harmless notices to expect from Claude Code: "not a model this version of Claude Code
 recognizes" and "claude.ai connectors are disabled" on launch, and on exit "gpt-6-astra isn't
@@ -163,10 +166,10 @@ claude ──► http://127.0.0.1:PORT (bridge, Bedrock mode) ──► bedrock-
 | Env | Default | Meaning |
 |---|---|---|
 | `CCB_PROVIDER` | unset (Codex) | `bedrock` = this mode |
-| `CCB_BEDROCK_REGION` | `us-west-2` | mantle region (also where the key is minted for) |
+| `CCB_BEDROCK_REGION` | `us-west-2` | mantle region (also where the key is minted for); must look like an AWS region |
 | `CCB_MODEL` / `CCB_SMALL_MODEL` | `zai.glm-5` / `zai.glm-4.7-flash` | used for Opus/Sonnet- and Haiku-class ids; Bedrock ids pass through |
-| `CCB_MAX_OUTPUT` | `16000` in `hal-bedrock` | ceiling on `max_tokens` sent upstream |
-| `CCB_BEDROCK_BASE` | — | tests only |
+| `CCB_MAX_OUTPUT` | `16000` in `hal-bedrock` | ceiling on output tokens sent upstream (Chat Completions and, for GPT, Responses); a positive whole number |
+| `CCB_BEDROCK_BASE` | — | tests only: refused unless it is the real mantle host or `CCB_ALLOW_TEST_UPSTREAMS=1` |
 
 Launchers (owner: `~/.zshrc` § HAL on AWS BEDROCK): `hal-bedrock [bedrock-id] [args]` (`/model` lists GPT-6 Astra, GPT-5.6 Terra and Luna, GLM-5,
 DeepSeek V3.2, Kimi K2.5, Qwen3 Coder, Devstral 2, GPT-OSS 120B and Grok 4.6). `hal-bedrock-claude [profile-id]`

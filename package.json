@@ -6,7 +6,7 @@
   "type": "module",
   "private": false,
   "scripts": {
-    "start": "bun run src/bridge.ts",
+    "start": "bun --no-env-file run src/bridge.ts",
     "test": "bun test",
     "check": "bunx @biomejs/biome check --write src test"
   },

@@ -65,7 +65,7 @@ export function decodeEnvelope(signature: unknown): { items: Json[] } | null {
 }
 
 // ---------- request: Anthropic → Responses ----------
-function mapModel(name: unknown, opts: MapOptions): string {
+export function mapModel(name: unknown, opts: { model: string; smallModel: string }): string {
 	// Claude Code's "[1m]" suffix is a client-side context hint, never part of the id sent upstream.
 	const m = (typeof name === "string" ? name : "").replace(/\[1m\]$/i, "");
 	if (/haiku/i.test(m)) return opts.smallModel;

@@ -4,6 +4,15 @@ import { timingSafeEqual } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+	type BedrockOptions,
+	BedrockRoutes,
+	BedrockTally,
+	BedrockToken,
+	isWrongRoute,
+	mintWithAwsGenerator,
+} from "./bedrock";
+import { ChatToAnthropic, toChatRequest } from "./chat";
 import { SseDecoder } from "./sse";
 import {
 	type AnthropicEvent,
@@ -60,6 +69,11 @@ export interface BridgeConfig {
 	/** Show the model's reasoning as thinking blocks (default off — keeps transcripts resumable on Claude). */
 	emitThinking?: boolean;
 	upstreamIdleMs?: number;
+	/**
+	 * Bedrock mode: every non-Claude-passthrough request goes to AWS Bedrock mantle as OpenAI Chat Completions,
+	 * with a short-term Bedrock API key minted from the AWS CLI login. The Codex login is never read.
+	 */
+	bedrock?: BedrockOptions & { maxOutputTokens?: number };
 	parentPid?: number;
 	watchdogMs?: number;
 }
@@ -125,9 +139,21 @@ function isClaudeModel(model: unknown, includeHaiku = false): boolean {
 }
 
 // Never forwarded: our own credential, and hop-by-hop / length headers the runtime recomputes.
-const DROP_REQUEST = new Set(["host", "content-length", "connection", "x-ccb-token", "accept-encoding", "transfer-encoding"]);
+const DROP_REQUEST = new Set([
+	"host",
+	"content-length",
+	"connection",
+	"x-ccb-token",
+	"accept-encoding",
+	"transfer-encoding",
+]);
 // Bun's fetch has already decoded the body, so encoding/length headers would now be wrong.
-const DROP_RESPONSE = new Set(["content-encoding", "content-length", "transfer-encoding", "connection"]);
+const DROP_RESPONSE = new Set([
+	"content-encoding",
+	"content-length",
+	"transfer-encoding",
+	"connection",
+]);
 
 interface CodexAuth {
 	accessToken: string;
@@ -215,17 +241,44 @@ async function readIdle(
 	}
 }
 
+/** What translateStream needs from a mapper: Responses (Codex) and Chat Completions (Bedrock) both fit. */
+interface StreamMapper {
+	push(raw: unknown): AnthropicEvent[];
+	finish(reason?: string): AnthropicEvent[];
+	readonly done: boolean;
+	/** Called on `data: [DONE]` (Chat Completions' normal end). Responses mappers ignore [DONE]. */
+	end?(): AnthropicEvent[];
+}
+
 export async function startBridge(cfg: BridgeConfig) {
 	const upstreamIdleMs = cfg.upstreamIdleMs ?? 10 * 60 * 1000;
 	const cacheKey = crypto.randomUUID();
-	const anthropicUpstream = (cfg.anthropicUpstream ?? "https://api.anthropic.com").replace(/\/$/, "");
+	const anthropicUpstream = (cfg.anthropicUpstream ?? "https://api.anthropic.com").replace(
+		/\/$/,
+		"",
+	);
 	const warned = new Set<string>();
 	const warnOnce = (msg: string) => {
 		if (warned.has(msg)) return;
 		warned.add(msg);
 		cfg.log(`warning: ${msg}`);
 	};
-	warnIfLoosePermissions(cfg.codexHome, cfg.log);
+	const bedrock = cfg.bedrock
+		? {
+				opts: cfg.bedrock,
+				base: (
+					cfg.bedrock.baseUrl ?? `https://bedrock-mantle.${cfg.bedrock.region}.api.aws`
+				).replace(/\/$/, ""),
+				token: new BedrockToken(
+					cfg.bedrock.mint ?? (() => mintWithAwsGenerator(cfg.bedrock?.region ?? "")),
+				),
+				routes: new BedrockRoutes(),
+				tally: new BedrockTally(),
+			}
+		: null;
+	// Fail at start-up, not on the first message: no AWS login → the launcher shows why.
+	if (bedrock) await bedrock.token.get();
+	else warnIfLoosePermissions(cfg.codexHome, cfg.log);
 
 	// The backend reports subscription usage on every reply; keep the latest and warn once per threshold.
 	let lastUsage: CodexUsage | null = null;
@@ -281,8 +334,11 @@ export async function startBridge(cfg: BridgeConfig) {
 	async function* translateStream(
 		res: Response,
 		abort: AbortController,
+		mapper: StreamMapper = new ResponsesToAnthropic({
+			warn: warnOnce,
+			emitThinking: cfg.emitThinking,
+		}),
 	): AsyncGenerator<AnthropicEvent> {
-		const mapper = new ResponsesToAnthropic({ warn: warnOnce, emitThinking: cfg.emitThinking });
 		const decoder = new SseDecoder({ maxLineBytes: cfg.maxLineBytes });
 		const reader = res.body?.getReader();
 		if (!reader) {
@@ -294,7 +350,11 @@ export async function startBridge(cfg: BridgeConfig) {
 				const { value, done } = await readIdle(reader, upstreamIdleMs);
 				if (done) break;
 				for (const frame of decoder.push(value)) {
-					if (frame.data === "[DONE]") continue;
+					if (frame.data === "[DONE]") {
+						if (!mapper.end) continue;
+						yield* mapper.end();
+						return;
+					}
 					let parsed: unknown;
 					try {
 						parsed = JSON.parse(frame.data);
@@ -364,7 +424,11 @@ export async function startBridge(cfg: BridgeConfig) {
 		if (res.status >= 300 && res.status < 400) {
 			await res.body?.cancel().catch(() => undefined);
 			cfg.log(`anthropic answered ${res.status} redirect — refused`);
-			return anthropicError(502, "api_error", `Anthropic answered with a redirect (${res.status}); refused — credentials are never sent on.`);
+			return anthropicError(
+				502,
+				"api_error",
+				`Anthropic answered with a redirect (${res.status}); refused — credentials are never sent on.`,
+			);
 		}
 		const out = new Headers();
 		for (const [k, v] of res.headers) if (!DROP_RESPONSE.has(k.toLowerCase())) out.set(k, v);
@@ -420,6 +484,11 @@ export async function startBridge(cfg: BridgeConfig) {
 		// Without a Claude login (token mode) the old mapping applies: Opus-class → the configured GPT model —
 		// unless the session is Claude-first (requireClaudeLogin), where that would be a silent model swap.
 		const modelId = typeof body.model === "string" ? body.model.slice(0, 80) : "?";
+		// Bedrock mode has one upstream: nothing — Claude login included — is ever forwarded to Anthropic.
+		if (bedrock) {
+			if (cfg.debug) cfg.log(`route ${modelId} → bedrock`);
+			return bedrockMessages(body, req, server);
+		}
 		if (isClaudeModel(body.model, cfg.claudeHaiku)) {
 			if (hasClaudeLogin(req, cfg.localToken)) {
 				if (cfg.debug) cfg.log(`route ${modelId} → anthropic`);
@@ -525,6 +594,18 @@ export async function startBridge(cfg: BridgeConfig) {
 			return anthropicError(502, "api_error", `upstream returned HTTP ${res.status}${suffix}`);
 		}
 
+		return reply(body, req, server, res, abort);
+	}
+
+	/** Stream the translated reply, or (no `stream: true`) assemble it into one JSON message. */
+	async function reply(
+		body: Record<string, unknown>,
+		req: Request,
+		server: { timeout(req: Request, s: number): void },
+		res: Response,
+		abort: AbortController,
+		mapper?: StreamMapper,
+	): Promise<Response> {
 		// The Messages API streams only when asked: an omitted `stream` means a single JSON reply.
 		// Claude Code's /model validation sends no `stream` and reads `usage` straight off the body.
 		if (body.stream !== true) {
@@ -532,7 +613,7 @@ export async function startBridge(cfg: BridgeConfig) {
 			const events: AnthropicEvent[] = [];
 			let bytes = 0;
 			try {
-				for await (const ev of translateStream(res, abort)) {
+				for await (const ev of translateStream(res, abort, mapper)) {
 					bytes += JSON.stringify(ev).length;
 					if (bytes > cap) throw new UpstreamError(`non-streaming reply exceeds ${cap} bytes`);
 					events.push(ev);
@@ -549,7 +630,7 @@ export async function startBridge(cfg: BridgeConfig) {
 		}
 
 		server.timeout(req, 0); // SSE can be quiet between events
-		const stream = translateStream(res, abort);
+		const stream = translateStream(res, abort, mapper);
 		// Bun accepts an async generator as a streaming body; the DOM lib types don't know that yet.
 		const sseBody = (async function* () {
 			for await (const ev of stream) yield sse(ev);
@@ -560,6 +641,144 @@ export async function startBridge(cfg: BridgeConfig) {
 				"Cache-Control": "no-cache",
 			},
 		});
+	}
+
+	/**
+	 * Bedrock mode: Anthropic Messages → OpenAI Chat Completions on bedrock-mantle. Only four headers leave:
+	 * the minted Bedrock key, content type, accept and user agent. Nothing from Claude Code is relayed.
+	 */
+	async function bedrockMessages(
+		body: Record<string, unknown>,
+		req: Request,
+		server: { timeout(req: Request, s: number): void },
+	): Promise<Response> {
+		if (!bedrock) throw new Error("bedrock not configured");
+		let chatBody: Record<string, unknown>;
+		try {
+			chatBody = toChatRequest(body, {
+				model: cfg.model,
+				smallModel: cfg.smallModel,
+				warn: warnOnce,
+				maxOutputTokens: bedrock.opts.maxOutputTokens,
+			});
+		} catch (err) {
+			if (err instanceof InvalidRequestError)
+				return anthropicError(400, "invalid_request_error", err.message);
+			throw err;
+		}
+		const model = String(chatBody.model);
+		const abort = new AbortController();
+		req.signal.addEventListener("abort", () => abort.abort(), { once: true });
+		const call = async (prefix: string, token: string): Promise<Response> => {
+			let r: Response;
+			try {
+				r = await fetch(`${bedrock.base}${prefix}/chat/completions`, {
+					method: "POST",
+					signal: abort.signal,
+					headers: {
+						Authorization: `Bearer ${token}`,
+						"Content-Type": "application/json",
+						Accept: "text/event-stream",
+						"User-Agent": `claude-code-codex-bridge/${VERSION} (bedrock)`,
+					},
+					body: JSON.stringify(chatBody),
+					redirect: "manual", // never re-send the Bedrock key to a redirect target (review H3)
+				});
+			} catch (err) {
+				// Claude Code cancelled the request (Esc, or a background call at exit) — not a network fault.
+				if (abort.signal.aborted) throw new UpstreamError("request cancelled by the client");
+				const code =
+					(err as { code?: string; name?: string }).code ?? (err as Error).name ?? "error";
+				cfg.log(`bedrock unreachable: ${code}`);
+				throw new UpstreamError(
+					`Could not reach AWS Bedrock (${code}). Check your network connection.`,
+				);
+			}
+			if (r.status >= 300 && r.status < 400) {
+				await r.body?.cancel().catch(() => undefined);
+				cfg.log(`bedrock answered ${r.status} redirect — refused`);
+				throw new UpstreamError(
+					`AWS Bedrock answered with a redirect (${r.status}); refused — credentials are never sent on.`,
+				);
+			}
+			return r;
+		};
+		let res: Response;
+		let reason = "";
+		try {
+			let token = await bedrock.token.get();
+			let prefix = bedrock.routes.prefix(model);
+			res = await call(prefix, token);
+			if (res.status === 401 || res.status === 403) {
+				// The key may have expired (12 h) — mint once more and retry.
+				reason = await upstreamReason(res, token);
+				if (!/payment|subscri|marketplace|access ?denied.*model/i.test(reason)) {
+					token = await bedrock.token.get(true);
+					res = await call(prefix, token);
+				}
+			}
+			if (res.status === 400 || res.status === 404) {
+				reason = await upstreamReason(res, token);
+				if (isWrongRoute(res.status, reason)) {
+					prefix = bedrock.routes.other(model);
+					res = await call(prefix, token);
+					if (res.ok) bedrock.routes.learn(model, prefix);
+				}
+			}
+			if (!res.ok && !res.bodyUsed) reason = await upstreamReason(res, token);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "upstream error";
+			return anthropicError(
+				err instanceof UpstreamError ? 502 : 401,
+				err instanceof UpstreamError ? "api_error" : "authentication_error",
+				msg,
+			);
+		}
+		if (!res.ok) {
+			const suffix = reason ? `: ${reason}` : "";
+			cfg.log(`bedrock ${model} HTTP ${res.status}${suffix}`);
+			if (res.status === 429) {
+				const r = anthropicError(
+					429,
+					"rate_limit_error",
+					`AWS Bedrock throttled ${model}${suffix}`,
+				);
+				const retry = res.headers.get("retry-after");
+				if (retry) r.headers.set("retry-after", retry);
+				return r;
+			}
+			if (res.status === 401 || res.status === 403)
+				return anthropicError(
+					401,
+					"authentication_error",
+					`AWS Bedrock refused ${model} (HTTP ${res.status})${suffix}`,
+				);
+			if (res.status === 400 || res.status === 404)
+				return anthropicError(
+					400,
+					"invalid_request_error",
+					`AWS Bedrock rejected the request for ${model}${suffix}`,
+				);
+			return anthropicError(
+				502,
+				"api_error",
+				`AWS Bedrock returned HTTP ${res.status} for ${model}${suffix}`,
+			);
+		}
+		const mapper = new ChatToAnthropic({ warn: warnOnce });
+		const tallied: StreamMapper = {
+			push: (raw) => mapper.push(raw),
+			finish: (r) => record(mapper.finish(r)),
+			end: () => record(mapper.end()),
+			get done() {
+				return mapper.done;
+			},
+		};
+		function record(evs: AnthropicEvent[]): AnthropicEvent[] {
+			if (mapper.finalUsage && bedrock) bedrock.tally.add(model, mapper.finalUsage);
+			return evs;
+		}
+		return reply(body, req, server, res, abort, tallied);
 	}
 
 	const server = Bun.serve({
@@ -576,6 +795,15 @@ export async function startBridge(cfg: BridgeConfig) {
 			if (req.method === "GET" && url.pathname === "/usage") {
 				// 204: a session that made no completed call has nothing to report. Not an error —
 				// a launcher asking on exit must be able to stay silent without parsing a body.
+				if (bedrock) {
+					if (bedrock.tally.empty) return new Response(null, { status: 204 });
+					const asText =
+						url.searchParams.get("format") === "text" ||
+						(req.headers.get("accept") ?? "").includes("text/plain");
+					return asText
+						? new Response(bedrock.tally.text(), { headers: { "Content-Type": "text/plain" } })
+						: Response.json(bedrock.tally.json());
+				}
 				if (!lastUsage) return new Response(null, { status: 204 });
 				const wantText =
 					url.searchParams.get("format") === "text" ||
@@ -589,14 +817,22 @@ export async function startBridge(cfg: BridgeConfig) {
 			if (req.method === "POST" && url.pathname === "/v1/messages/count_tokens") {
 				const text = await readCapped(req);
 				if (text === null)
-					return anthropicError(413, "invalid_request_error", `request body exceeds ${cfg.maxBodyBytes} bytes`);
+					return anthropicError(
+						413,
+						"invalid_request_error",
+						`request body exceeds ${cfg.maxBodyBytes} bytes`,
+					);
 				let parsed: Record<string, unknown>;
 				try {
 					parsed = JSON.parse(text);
 				} catch {
 					return anthropicError(400, "invalid_request_error", "body is not valid JSON");
 				}
-				if (isClaudeModel(parsed?.model, cfg.claudeHaiku) && hasClaudeLogin(req, cfg.localToken))
+				if (
+					!bedrock &&
+					isClaudeModel(parsed?.model, cfg.claudeHaiku) &&
+					hasClaudeLogin(req, cfg.localToken)
+				)
 					return claudePassthrough(req, text, srv);
 				return Response.json({ input_tokens: estimateTokens(parsed) });
 			}
@@ -643,6 +879,14 @@ if (import.meta.main) {
 		console.error("CCB_LOCAL_TOKEN is required (the launcher sets it)");
 		process.exit(2);
 	}
+	const isBedrock = env.CCB_PROVIDER === "bedrock";
+	const bedrockCfg = isBedrock
+		? {
+				region: env.CCB_BEDROCK_REGION || "us-west-2",
+				baseUrl: env.CCB_BEDROCK_BASE || undefined,
+				maxOutputTokens: env.CCB_MAX_OUTPUT ? Number(env.CCB_MAX_OUTPUT) : undefined,
+			}
+		: undefined;
 	const bridge = await startBridge({
 		host: env.CCB_HOST ?? "127.0.0.1",
 		port: Number(env.CCB_PORT ?? 0),
@@ -652,8 +896,9 @@ if (import.meta.main) {
 		claudeHaiku: env.CCB_CLAUDE_HAIKU === "1",
 		requireClaudeLogin: env.CCB_REQUIRE_CLAUDE_LOGIN === "1",
 		codexHome: env.CODEX_HOME ?? join(homedir(), ".codex"),
-		model: env.CCB_MODEL ?? "gpt-6-astra",
-		smallModel: env.CCB_SMALL_MODEL ?? "gpt-5.6-luna",
+		model: env.CCB_MODEL ?? (isBedrock ? "zai.glm-5" : "gpt-6-astra"),
+		smallModel: env.CCB_SMALL_MODEL ?? (isBedrock ? "zai.glm-4.7-flash" : "gpt-5.6-luna"),
+		bedrock: bedrockCfg,
 		debug: env.CCB_DEBUG === "1",
 		log: (line) => console.error(`[ccb] ${line}`),
 		maxBodyBytes: 32 * 1024 * 1024,
@@ -666,6 +911,9 @@ if (import.meta.main) {
 		serviceTier: env.CCB_SERVICE_TIER || undefined,
 		parentPid: env.CCB_PARENT_PID ? Number(env.CCB_PARENT_PID) : undefined,
 		watchdogMs: env.CCB_WATCHDOG_MS ? Number(env.CCB_WATCHDOG_MS) : undefined,
+	}).catch((err: unknown) => {
+		console.error(`[ccb] cannot start: ${err instanceof Error ? err.message : "unknown error"}`);
+		process.exit(3);
 	});
 	console.log(JSON.stringify({ port: bridge.port }));
 }

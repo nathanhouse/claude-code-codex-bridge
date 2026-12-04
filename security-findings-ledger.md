@@ -38,6 +38,18 @@ SLA (review-by from adjusted severity): HIGH 7 d · MEDIUM 30 d · LOW 90 d.
 
 Suite after fixes: 92 pass · `tsc -p .` clean · `selftest.sh` passes.
 
+## Bedrock mode (2026-12-04) — new egress, new credential — NOT yet adversarially reviewed
+
+| Concern | Control | Verification |
+|---|---|---|
+| Bedrock key leak | minted in-process by AWS's generator; memory only; redacted from relayed errors; never logged | tests `billing refusal … key never appears`, `upstream 400 … key redacted`; logs checked for the key |
+| Wrong upstream | Bedrock mode never forwards to Anthropic/OpenAI, Claude login or not; count_tokens never passes through | test `a Claude login on a Claude id still goes to Bedrock` |
+| Header relay | exactly four headers to mantle (key, content-type, accept, user-agent) | test `only four headers reach Bedrock` |
+| Redirect | `redirect:"manual"`, 3xx refused (as H3) | code review; same pattern as H3 |
+| Billing | metered per token to AWS; launcher prints tokens per model on exit | live 2026-12-04 |
+
+Open: run `adversarial-code-review` over `src/chat.ts`, `src/bedrock.ts` and the Bedrock part of `src/bridge.ts` before relying on it for client work.
+
 ## Review history
 
 | Date | Type | Scope | Families | Confirmed | FP | Bug log |

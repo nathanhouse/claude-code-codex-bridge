@@ -34,7 +34,7 @@ is nothing to trust:
   Claude login never goes to OpenAI. Findings and accepted risks: `security-findings-ledger.md`.
 
 Read it in an afternoon: `src/sse.ts` (SSE decoder), `src/translate.ts` (the mapping), `src/bridge.ts` (the server),
-`src/usage.ts` (subscription usage).
+`src/usage.ts` (subscription usage), and for Bedrock mode `src/chat.ts` (Chat Completions mapping) and `src/bedrock.ts` (key, routes, tally).
 
 ## Requirements
 
@@ -129,6 +129,48 @@ exact env and args), or use `cc-astra` with `CCB_DRY_RUN=1` (what `selftest.sh` 
 **Model validation:** a request with no `stream` field gets one JSON reply, as the Messages API defines. Before
 2026-10-09 it got SSE, and `/model gpt-5.6-sol` failed with `undefined is not an object (evaluating
 'dr.usage.input_tokens')`.
+
+## Bedrock mode (`hal-bedrock`) — non-Claude models on AWS Bedrock
+
+`CCB_PROVIDER=bedrock` turns the bridge into a translator for **AWS Bedrock mantle**: Anthropic Messages in,
+**OpenAI Chat Completions** out to `https://bedrock-mantle.{region}.api.aws`. That is how Claude Code runs GLM, DeepSeek,
+Kimi, Qwen, Mistral, GPT-OSS, Grok and GPT on Bedrock — mantle's `/anthropic` route serves Claude only.
+**Billed per token to your AWS account. There is no subscription.**
+
+```
+claude ──► http://127.0.0.1:PORT (bridge, Bedrock mode) ──► bedrock-mantle.us-west-2.api.aws/{v1|openai/v1}/chat/completions
+                                                              Bedrock API key minted from your AWS CLI login
+```
+
+- **Key:** at start-up the bridge mints a 12-hour Bedrock API key with AWS's official `aws-bedrock-token-generator`
+  (`uv run --with aws-bedrock-token-generator==1.1.0`; a local SigV4 presign — no IAM change). It is held in memory only and
+  minted again at 11 h or after a 401. It is never logged or written to disk, and is redacted from any error text.
+  No AWS login means the bridge refuses to start and says why.
+- **One upstream.** Nothing goes to Anthropic or OpenAI in this mode, even if a Claude login arrives. Only four
+  headers leave: the key, content type, accept and user agent.
+- **Routes:** `openai.*`, `xai.*` and `google.*` ids go to `/openai/v1`. Everything else goes to `/v1`. If a model answers
+  "not supported on this route", the bridge retries on the other route once and remembers that for the session.
+- **Tool calls** are buffered and sent as whole `tool_use` blocks when the reply ends (parallel calls included). Arguments
+  that aren't valid JSON end the turn with an error rather than running an empty call.
+- **Reasoning** (`reasoning_content`) is not shown. A reply that is *only* reasoning logs a warning to raise `max_tokens`.
+- **Spend:** the launcher prints this session's tokens per model on exit (`GET /usage` while running).
+
+| Env | Default | Meaning |
+|---|---|---|
+| `CCB_PROVIDER` | unset (Codex) | `bedrock` = this mode |
+| `CCB_BEDROCK_REGION` | `us-west-2` | mantle region (also where the key is minted for) |
+| `CCB_MODEL` / `CCB_SMALL_MODEL` | `zai.glm-5` / `zai.glm-4.7-flash` | used for Opus/Sonnet- and Haiku-class ids; Bedrock ids pass through |
+| `CCB_MAX_OUTPUT` | `16000` in `hal-bedrock` | ceiling on `max_tokens` sent upstream |
+| `CCB_BEDROCK_BASE` | — | tests only |
+
+Launchers (owner: `~/.zshrc` § HAL on AWS BEDROCK): `hal-bedrock [bedrock-id] [args]` (`/model` lists GLM-5,
+DeepSeek V3.2, Kimi K2.5, Qwen3 Coder, Devstral 2, GPT-OSS 120B and Grok 4.6). `hal-bedrock-claude [profile-id]`
+runs Claude on Bedrock through Claude Code's **built-in** Bedrock mode, with no bridge. Both are in `hal-pick` (11–14).
+`GET /v1/models` on mantle (free) lists the ids your account can call.
+
+Verified live 2026-12-04: a tool round-trip (call, result, answer) on `zai.glm-5`, `deepseek.v3.2`, `moonshotai.kimi-k2.5`,
+`openai.gpt-oss-120b` and `xai.grok-4.6` (via `/openai/v1`). A real `hal-bedrock` session read a file and ran a
+command (≈43K tokens). `hal-bedrock-claude` answered on Haiku 5.5.
 
 ## Prompt cache
 

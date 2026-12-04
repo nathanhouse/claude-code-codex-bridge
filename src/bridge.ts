@@ -11,6 +11,7 @@ import {
 	BedrockToken,
 	isWrongRoute,
 	mintWithAwsGenerator,
+	refusedParam,
 } from "./bedrock";
 import { ChatToAnthropic, toChatRequest } from "./chat";
 import { SseDecoder } from "./sse";
@@ -19,6 +20,7 @@ import {
 	aggregate,
 	estimateTokens,
 	InvalidRequestError,
+	mapModel,
 	ResponsesToAnthropic,
 	toResponsesRequest,
 	UpstreamError,
@@ -653,14 +655,26 @@ export async function startBridge(cfg: BridgeConfig) {
 		server: { timeout(req: Request, s: number): void },
 	): Promise<Response> {
 		if (!bedrock) throw new Error("bedrock not configured");
+		// GPT-5.6/6 on Bedrock refuse function tools on Chat Completions ("use /v1/responses", live 2026-12-04), so
+		// they go to mantle's Responses API through the same mapper the Codex path uses — with store:false.
+		const target = mapModel(body.model, { model: cfg.model, smallModel: cfg.smallModel });
+		const useResponses = /^openai\.gpt-(?!oss)/.test(target);
 		let chatBody: Record<string, unknown>;
 		try {
-			chatBody = toChatRequest(body, {
-				model: cfg.model,
-				smallModel: cfg.smallModel,
-				warn: warnOnce,
-				maxOutputTokens: bedrock.opts.maxOutputTokens,
-			});
+			chatBody = useResponses
+				? toResponsesRequest(body, {
+						model: cfg.model,
+						smallModel: cfg.smallModel,
+						cacheKey: routeId(req.headers.get("x-claude-code-session-id")) ?? cacheKey,
+						warn: warnOnce,
+						reasoningEffort: cfg.reasoningEffort,
+					})
+				: toChatRequest(body, {
+						model: cfg.model,
+						smallModel: cfg.smallModel,
+						warn: warnOnce,
+						maxOutputTokens: bedrock.opts.maxOutputTokens,
+					});
 		} catch (err) {
 			if (err instanceof InvalidRequestError)
 				return anthropicError(400, "invalid_request_error", err.message);
@@ -672,7 +686,8 @@ export async function startBridge(cfg: BridgeConfig) {
 		const call = async (prefix: string, token: string): Promise<Response> => {
 			let r: Response;
 			try {
-				r = await fetch(`${bedrock.base}${prefix}/chat/completions`, {
+				const path = useResponses ? "/openai/v1/responses" : `${prefix}/chat/completions`;
+				r = await fetch(`${bedrock.base}${path}`, {
 					method: "POST",
 					signal: abort.signal,
 					headers: {
@@ -681,7 +696,7 @@ export async function startBridge(cfg: BridgeConfig) {
 						Accept: "text/event-stream",
 						"User-Agent": `claude-code-codex-bridge/${VERSION} (bedrock)`,
 					},
-					body: JSON.stringify(chatBody),
+					body: JSON.stringify(bedrock.routes.shape(model, chatBody)),
 					redirect: "manual", // never re-send the Bedrock key to a redirect target (review H3)
 				});
 			} catch (err) {
@@ -719,10 +734,17 @@ export async function startBridge(cfg: BridgeConfig) {
 			}
 			if (res.status === 400 || res.status === 404) {
 				reason = await upstreamReason(res, token);
-				if (isWrongRoute(res.status, reason)) {
+				if (!useResponses && isWrongRoute(res.status, reason)) {
 					prefix = bedrock.routes.other(model);
 					res = await call(prefix, token);
 					if (res.ok) bedrock.routes.learn(model, prefix);
+				}
+				// A parameter this model refuses (GPT on Bedrock: max_tokens → max_completion_tokens) — adjust and retry.
+				for (let i = 0; i < 3 && res.status === 400; i++) {
+					if (res.bodyUsed === false) reason = await upstreamReason(res, token);
+					const param = refusedParam(reason);
+					if (!param || !bedrock.routes.learnRefused(model, param)) break;
+					res = await call(prefix, token);
 				}
 			}
 			if (!res.ok && !res.bodyUsed) reason = await upstreamReason(res, token);
@@ -765,17 +787,29 @@ export async function startBridge(cfg: BridgeConfig) {
 				`AWS Bedrock returned HTTP ${res.status} for ${model}${suffix}`,
 			);
 		}
-		const mapper = new ChatToAnthropic({ warn: warnOnce });
+		const mapper: StreamMapper = useResponses
+			? new ResponsesToAnthropic({ warn: warnOnce, emitThinking: cfg.emitThinking })
+			: new ChatToAnthropic({ warn: warnOnce });
 		const tallied: StreamMapper = {
-			push: (raw) => mapper.push(raw),
+			push: (raw) => record(mapper.push(raw)),
 			finish: (r) => record(mapper.finish(r)),
-			end: () => record(mapper.end()),
+			end: mapper.end ? () => record(mapper.end?.() ?? []) : undefined,
 			get done() {
 				return mapper.done;
 			},
 		};
+		/** Tally this call from the message_delta usage either mapper emits. */
 		function record(evs: AnthropicEvent[]): AnthropicEvent[] {
-			if (mapper.finalUsage && bedrock) bedrock.tally.add(model, mapper.finalUsage);
+			for (const ev of evs) {
+				if (ev.type !== "message_delta" || !ev.usage || !bedrock) continue;
+				const u = ev.usage as Record<string, number>;
+				const cached = Number(u.cache_read_input_tokens ?? 0);
+				bedrock.tally.add(model, {
+					input: Number(u.input_tokens ?? 0) + cached,
+					cached,
+					output: Number(u.output_tokens ?? 0),
+				});
+			}
 			return evs;
 		}
 		return reply(body, req, server, res, abort, tallied);

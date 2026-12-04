@@ -90,6 +90,49 @@ export class BedrockRoutes {
 	learn(model: string, prefix: string): void {
 		this.learned.set(model, prefix);
 	}
+
+	/**
+	 * Request parameters a model has refused ("Unsupported parameter: 'max_tokens' is not supported with this model").
+	 * GPT-5.6/6 on Bedrock want `max_completion_tokens` (live 2026-12-04); anything else refused is dropped.
+	 */
+	private readonly refused = new Map<string, Set<string>>();
+	shape(model: string, body: Record<string, unknown>): Record<string, unknown> {
+		const out = { ...body };
+		const refused = this.refused.get(model) ?? new Set(/^openai\.gpt-(?!oss)/.test(model) ? ["max_tokens"] : []);
+		for (const p of refused) {
+			if (!(p in out)) continue;
+			if (p === "max_tokens") out.max_completion_tokens = out.max_tokens;
+			delete out[p];
+		}
+		return out;
+	}
+	/** Remember a refused parameter; false when it isn't one we can do without (or was already known — no loops). */
+	learnRefused(model: string, param: string): boolean {
+		if (!ADJUSTABLE.has(param)) return false;
+		const set = this.refused.get(model) ?? new Set(/^openai\.gpt-(?!oss)/.test(model) ? ["max_tokens"] : []);
+		if (set.has(param)) return false;
+		set.add(param);
+		this.refused.set(model, set);
+		return true;
+	}
+}
+
+const ADJUSTABLE = new Set([
+	"max_tokens",
+	"temperature",
+	"top_p",
+	"stop",
+	"stream_options",
+	"tool_choice",
+	"prompt_cache_key",
+	"include",
+	"service_tier",
+]);
+
+/** The parameter named in an upstream "unsupported parameter" 400, or null. */
+export function refusedParam(reason: string): string | null {
+	const m = /Unsupported parameter:\s*'([a-z_]+)'/i.exec(reason) ?? /'([a-z_]+)' is not supported with this model/i.exec(reason);
+	return m?.[1] ?? null;
 }
 
 /** "isn't supported on this route" / "does not support" — the signal to try the other prefix. */

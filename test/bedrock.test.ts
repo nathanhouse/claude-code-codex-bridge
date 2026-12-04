@@ -87,6 +87,15 @@ const TOOL_SSE = [
 	"data: [DONE]\n\n",
 ].join("");
 
+const RESPONSES_SSE = [
+	chunk({ type: "response.created", response: { id: "resp_1", model: "gpt-6-astra" } }),
+	chunk({ type: "response.output_item.added", output_index: 0, item: { id: "m1", type: "message", role: "assistant", content: [] } }),
+	chunk({ type: "response.content_part.added", item_id: "m1", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } }),
+	chunk({ type: "response.output_text.delta", item_id: "m1", output_index: 0, content_index: 0, delta: "pong" }),
+	chunk({ type: "response.output_item.done", output_index: 0, item: { id: "m1", type: "message", role: "assistant", content: [{ type: "output_text", text: "pong" }] } }),
+	chunk({ type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 40, input_tokens_details: { cached_tokens: 0 }, output_tokens: 2 } } }),
+].join("");
+
 describe("toChatRequest", () => {
 	test("system, text, images, tool use and tool results map to Chat Completions", () => {
 		const out = toChatRequest(
@@ -233,7 +242,7 @@ describe("ChatToAnthropic", () => {
 });
 
 // ---------- the bridge in Bedrock mode against a mock mantle ----------
-type Mode = "ok" | "tool" | "expired" | "payment" | "route" | "400";
+type Mode = "ok" | "tool" | "expired" | "payment" | "route" | "400" | "param";
 let mode: Mode = "ok";
 let hits: { path: string; headers: Record<string, string>; body: Record<string, unknown> }[] = [];
 let mints = 0;
@@ -260,11 +269,15 @@ const mantle = Bun.serve({
 				{ error: { message: "Model xai.grok-4.6 isn't supported on this route" } },
 				{ status: 400 },
 			);
+		if (mode === "param" && "temperature" in body)
+			return Response.json({ error: { message: "Unsupported parameter: 'temperature' is not supported with this model." } }, { status: 400 });
 		if (mode === "400")
 			return Response.json(
 				{ error: { message: `max_tokens too large (${auth})` } },
 				{ status: 400 },
 			);
+		if (url.pathname.endsWith("/responses"))
+			return new Response(RESPONSES_SSE, { headers: { "Content-Type": "text/event-stream" } });
 		return new Response(mode === "tool" ? TOOL_SSE : TEXT_SSE, {
 			headers: { "Content-Type": "text/event-stream" },
 		});
@@ -395,6 +408,31 @@ describe("bridge — Bedrock mode", () => {
 		hits = [];
 		expect((await post({ ...ask, model: "deepseek.v3.2" })).status).toBe(200);
 		expect(hits.map((h) => h.path)).toEqual(["/openai/v1/chat/completions"]);
+	});
+
+	test("GPT-5.6/6 go to mantle's Responses API with store:false; GPT-OSS stays on Chat Completions", async () => {
+		mode = "ok";
+		hits = [];
+		const r = await post({ ...ask, model: "openai.gpt-6-astra" });
+		expect(((await r.json()) as { content: unknown }).content).toEqual([{ type: "text", text: "pong" }]);
+		await post({ ...ask, model: "openai.gpt-oss-120b" });
+		expect(hits[0]!.path).toBe("/openai/v1/responses");
+		expect(hits[0]!.body.store).toBe(false);
+		expect(hits[0]!.body.model).toBe("openai.gpt-6-astra");
+		expect(hits[1]!.path).toBe("/openai/v1/chat/completions");
+		expect(hits[1]!.body.max_tokens).toBe(100);
+		const u = await fetch(`${base}/usage`, { headers: { Authorization: `Bearer ${LOCAL}` } });
+		expect(((await u.json()) as Record<string, { input: number }>)["openai.gpt-6-astra"]!.input).toBe(40);
+	});
+
+	test("a refused parameter is dropped, the call retried once, and remembered", async () => {
+		mode = "param";
+		hits = [];
+		expect((await post({ ...ask, model: "qwen.qwen3-32b", temperature: 0.2 })).status).toBe(200);
+		expect(hits.length).toBe(2);
+		hits = [];
+		expect((await post({ ...ask, model: "qwen.qwen3-32b", temperature: 0.2 })).status).toBe(200);
+		expect(hits.length).toBe(1);
 	});
 
 	test("GPT / Grok / Gemma ids start on /openai/v1", async () => {

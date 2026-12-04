@@ -150,6 +150,11 @@ claude ──► http://127.0.0.1:PORT (bridge, Bedrock mode) ──► bedrock-
   headers leave: the key, content type, accept and user agent.
 - **Routes:** `openai.*`, `xai.*` and `google.*` ids go to `/openai/v1`. Everything else goes to `/v1`. If a model answers
   "not supported on this route", the bridge retries on the other route once and remembers that for the session.
+- **Frontier GPT (`openai.gpt-6-astra`, `gpt-5.6-terra`, `gpt-5.6-luna`)** refuse function tools on Chat Completions
+  ("use /v1/responses"), so they go to mantle's **Responses API** (`/openai/v1/responses`) through the same mapper the
+  Codex path uses, with `store:false`. GPT-OSS stays on Chat Completions.
+- **Refused parameters:** when a model answers "Unsupported parameter: 'X'", the bridge drops X (or renames
+  `max_tokens` → `max_completion_tokens`), retries, and remembers it for the session.
 - **Tool calls** are buffered and sent as whole `tool_use` blocks when the reply ends (parallel calls included). Arguments
   that aren't valid JSON end the turn with an error rather than running an empty call.
 - **Reasoning** (`reasoning_content`) is not shown. A reply that is *only* reasoning logs a warning to raise `max_tokens`.
@@ -163,13 +168,13 @@ claude ──► http://127.0.0.1:PORT (bridge, Bedrock mode) ──► bedrock-
 | `CCB_MAX_OUTPUT` | `16000` in `hal-bedrock` | ceiling on `max_tokens` sent upstream |
 | `CCB_BEDROCK_BASE` | — | tests only |
 
-Launchers (owner: `~/.zshrc` § HAL on AWS BEDROCK): `hal-bedrock [bedrock-id] [args]` (`/model` lists GLM-5,
+Launchers (owner: `~/.zshrc` § HAL on AWS BEDROCK): `hal-bedrock [bedrock-id] [args]` (`/model` lists GPT-6 Astra, GPT-5.6 Terra and Luna, GLM-5,
 DeepSeek V3.2, Kimi K2.5, Qwen3 Coder, Devstral 2, GPT-OSS 120B and Grok 4.6). `hal-bedrock-claude [profile-id]`
-runs Claude on Bedrock through Claude Code's **built-in** Bedrock mode, with no bridge. Both are in `hal-pick` (11–14).
+runs Claude on Bedrock through Claude Code's **built-in** Bedrock mode, with no bridge. Both are in `hal-pick` (11–16) and on the HAB + menu (right-click).
 `GET /v1/models` on mantle (free) lists the ids your account can call.
 
 Verified live 2026-12-04: a tool round-trip (call, result, answer) on `zai.glm-5`, `deepseek.v3.2`, `moonshotai.kimi-k2.5`,
-`openai.gpt-oss-120b` and `xai.grok-4.6` (via `/openai/v1`). A real `hal-bedrock` session read a file and ran a
+`openai.gpt-oss-120b`, `xai.grok-4.6` (via `/openai/v1`), and `openai.gpt-6-astra` and `openai.gpt-5.6-luna` (via Responses). A real `hal-bedrock` session read a file and ran a
 command (≈43K tokens). `hal-bedrock-claude` answered on Haiku 5.5.
 
 ## Prompt cache
